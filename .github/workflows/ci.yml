@@ -1,0 +1,20 @@
+# Estate tier-k Python gate matrix via the shared python-kit workflow.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    uses: WyattAu/engineering-standards/.github/workflows/python-kit.yml@acdc0f451fdad77b81a00ca0c91870b0c8c2f4ab
+    with:
+      python-version: "3.13"
