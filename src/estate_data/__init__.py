@@ -8,6 +8,7 @@ scrape-signal producer contract (SIGNAL-STANDARD.md SIG-1..SIG-5):
   ManifestData/write_manifest  batch manifest, atomic, after completion (SIG-2, SIG-3)
   verify_manifest              refuse a batch whose sha256/records disagree (SIG-2)
   notify_eventbus              one best-effort POST per completed batch (SIG-4, SIG-5)
+  bridge_supabase              pull a Supabase table into spool+manifest+batch event
 
 Consumers vendor this file (src/estate_data/__init__.py) and pin it by
 sha256 in their own contract tests; see SIGNAL-STANDARD.md.
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -318,3 +320,127 @@ def notify_eventbus(
         "the manifest on disk remains the durable record"
     )
     return False
+
+
+# --- Supabase silo bridge (data-scraper-agent output -> signal) -------------
+
+
+def pull_supabase_table(
+    base_url: str,
+    table: str,
+    api_key: str,
+    *,
+    select: str = "*",
+    page_size: int = 1000,
+    order: str | None = None,
+    timeout: float = 30.0,
+) -> Iterator[dict[str, Any]]:
+    """Yield every row of a Supabase (PostgREST) table, paginated.
+
+    PostgREST caps each response (1000 rows on hosted Supabase), so page
+    with limit/offset until a short page arrives. Raises `RuntimeError`
+    on a non-2xx response - a partial pull must surface, never look
+    complete.
+    """
+    if page_size < 1:
+        raise ValueError("page_size must be >= 1")
+    offset = 0
+    base = base_url.rstrip("/")
+    while True:
+        params = {"select": select, "limit": str(page_size), "offset": str(offset)}
+        if order:
+            params["order"] = order
+        qs = "&".join(f"{k}={_quote(v)}" for k, v in params.items())
+        req = urllib.request.Request(
+            f"{base}/rest/v1/{_quote(table)}?{qs}",
+            headers={
+                "apikey": api_key,
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read()
+        except urllib.error.HTTPError as e:
+            detail = e.read()[:200].decode("utf-8", "replace")
+            raise RuntimeError(f"supabase {table}: HTTP {e.code}: {detail}") from e
+        except (urllib.error.URLError, OSError) as e:
+            raise RuntimeError(f"supabase {table}: {e}") from e
+        rows = json.loads(body)
+        if not isinstance(rows, list):
+            raise RuntimeError(f"supabase {table}: expected a JSON array of rows")
+        if not rows:
+            return
+        for row in rows:
+            if not isinstance(row, dict):
+                raise RuntimeError(f"supabase {table}: row is not a JSON object")
+            yield row
+        if len(rows) < page_size:
+            return
+        offset += len(rows)
+
+
+def _quote(value: str) -> str:
+    return urllib.parse.quote(value, safe="")
+
+
+def bridge_supabase(
+    base_url: str,
+    table: str,
+    api_key: str,
+    spool_path: str | os.PathLike[str],
+    *,
+    source: str,
+    as_of: str | None = None,
+    notes: str = "",
+    select: str = "*",
+    page_size: int = 1000,
+    order: str | None = None,
+    notify: bool = True,
+    eventbus_url: str | None = None,
+    token_file: str | None = None,
+) -> str | None:
+    """Turn a Supabase table (data-scraper-agent silo) into a signal batch.
+
+    The catalog skill's agents write final-state rows to Notion/Sheets/
+    Supabase and are overwritten on skill update; this bridge leaves the
+    skill untouched and reads its Supabase table instead: every row
+    lands in an append-only JSONL spool (SIG-2), the manifest is written
+    only after the last page (SIG-3), and the manifest envelope is
+    published best-effort on `data.<source>.batch` (SIG-4, SIG-5).
+    Returns the manifest path, or None when the table is empty.
+    """
+    spool = os.fspath(spool_path)
+    written = 0
+    with JsonlWriter(spool) as w:
+        for row in pull_supabase_table(
+            base_url,
+            table,
+            api_key,
+            select=select,
+            page_size=page_size,
+            order=order,
+        ):
+            w.write(row)
+            written += 1
+    if written == 0:
+        return None
+    kind = f"{source}.raw.manifest"
+    man = ManifestData(
+        file=os.path.basename(spool),
+        records=written,
+        sha256=sha256_file(spool),
+        as_of=as_of or _now_rfc3339(),
+        producer=source,
+        notes=notes,
+    )
+    mpath = write_manifest(spool, man, kind)
+    if notify:
+        notify_eventbus(
+            topic_for(kind),
+            man.to_envelope(kind),
+            url=eventbus_url,
+            token_file=token_file,
+        )
+    return mpath

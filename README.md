@@ -13,6 +13,23 @@ The canonical Python **estate.data** module: the Python twin of
 | `ManifestData` / `write_manifest` | batch manifest, atomic, written only after completion | SIG-2, SIG-3 |
 | `verify_manifest` | refuse a batch whose sha256/records disagree | SIG-2 |
 | `topic_for` / `notify_eventbus` | one best-effort `data.<source>.batch` POST per completed batch | SIG-4, SIG-5 |
+| `pull_supabase_table` / `bridge_supabase` | read a Supabase (PostgREST) table into spool + manifest + batch event | SIG-2..SIG-5 |
+
+## Supabase silo bridge (data-scraper-agent output)
+
+The external `data-scraper-agent` catalog skill writes final-state rows to
+Notion/Sheets/Supabase and is overwritten on update, so the estate does not
+edit it. The bridge reads its Supabase table instead:
+
+```console
+python -m estate_data --source jobs --table jobs --spool out/jobs.jsonl
+```
+
+Rows land in the append-only JSONL spool, the manifest is written only after
+the last page (a partial pull leaves no adoptable manifest), and the manifest
+envelope is published best-effort on `data.<source>.batch`. Config:
+`SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` (or `SUPABASE_KEY`), plus the
+eventbus env below.
 
 ## Vendoring (consumers)
 
